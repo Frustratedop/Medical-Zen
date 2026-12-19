@@ -16,12 +16,37 @@ import {
   runVoiceSearchTranscription,
 } from './server/aiService.ts';
 
+import {
+  type AuthenticatedRequest,
+  BoundedTtlCache,
+  createCorsMiddleware,
+  createRateLimiter,
+  createServerAuth,
+  parseAllowedOrigins,
+  securityHeadersMiddleware,
+} from './server/auth.ts';
+
 dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+const serverAuth = createServerAuth();
+const allowedOrigins = parseAllowedOrigins();
 
-app.use(express.json({ limit: '10mb' }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(securityHeadersMiddleware);
+app.use(createCorsMiddleware(allowedOrigins));
+
+// Tight default JSON body limit; media endpoints opt into larger limits individually
+const defaultJsonParser = express.json({ limit: '256kb' });
+const photoJsonParser = express.json({ limit: '10mb' });
+const audioJsonParser = express.json({ limit: '6mb' });
+
+const barcodeRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+const aiRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
+const controlsRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 20 });
+const catalogRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 60 });
 
 // Shared Gemini client utility with mandatory User-Agent telemetry header
 function getGeminiClient(): GoogleGenAI {
@@ -46,17 +71,16 @@ interface CacheEntry {
   notFound: boolean;
   fetchedAt: number;
 }
-const barcodeCache = new Map<string, CacheEntry>();
+const BARCODE_HIT_TTL_MS = 30 * 86400000;
+const BARCODE_MISS_TTL_MS = 10 * 60 * 1000;
+const barcodeCache = new BoundedTtlCache<CacheEntry>(2000, BARCODE_HIT_TTL_MS);
 
 async function lookupExternalSources(cleanBarcode: string) {
   const cached = barcodeCache.get(cleanBarcode);
   const now = Date.now();
   if (cached) {
-    const maxAge = cached.notFound ? 10 * 60 * 1000 : 30 * 86400000;
-    if (now - cached.fetchedAt < maxAge) {
-      if (cached.notFound) return { found: false, notFound: true };
-      return { found: true, ...cached.payload };
-    }
+    if (cached.notFound) return { found: false, notFound: true };
+    return { found: true, ...cached.payload };
   }
 
   const fetchJsonWithTimeout = async (url: string, headers: Record<string, string>, ms = 3500) => {
@@ -294,177 +318,273 @@ async function lookupExternalSources(cleanBarcode: string) {
     }
   }
 
-  barcodeCache.set(cleanBarcode, {
-    source: 'none',
-    notFound: true,
-    fetchedAt: now,
-  });
+  barcodeCache.set(
+    cleanBarcode,
+    {
+      source: 'none',
+      notFound: true,
+      fetchedAt: now,
+    },
+    BARCODE_MISS_TTL_MS
+  );
   return { found: false, notFound: true };
 }
 
-// 1. Lookup Barcode Proxy Endpoint (Open Products/Food/Beauty Facts + openFDA + UPCitemdb + Google Search Grounding)
-app.post('/api/lookupExternalBarcode', async (req, res) => {
-  try {
-    const { barcode } = req.body;
-    if (!barcode || typeof barcode !== 'string') {
-      return res.status(400).json({ error: 'invalid-argument', message: 'Barcode is required' });
+// 1. Lookup Barcode Proxy Endpoint (authenticated + rate limited)
+app.post(
+  '/api/lookupExternalBarcode',
+  defaultJsonParser,
+  serverAuth.requireAuth,
+  barcodeRateLimiter,
+  async (req, res) => {
+    try {
+      const { barcode } = req.body || {};
+      if (!barcode || typeof barcode !== 'string') {
+        return res.status(400).json({ error: 'invalid-argument', message: 'Barcode is required' });
+      }
+      const cleanBarcode = barcode.replace(/\s+/g, '').trim();
+      if (!/^[0-9A-Za-z-]{4,32}$/.test(cleanBarcode)) {
+        return res.status(400).json({ error: 'invalid-argument', message: 'Invalid barcode format' });
+      }
+      const result = await lookupExternalSources(cleanBarcode);
+      return res.json(result);
+    } catch (err) {
+      console.error('External barcode lookup error:', err);
+      return res.status(500).json({ error: 'internal', message: 'External lookup failed' });
     }
-    const cleanBarcode = barcode.replace(/\s+/g, '').trim();
-    if (!/^[0-9A-Za-z-]{4,32}$/.test(cleanBarcode)) {
-      return res.status(400).json({ error: 'invalid-argument', message: 'Invalid barcode format' });
-    }
-    const result = await lookupExternalSources(cleanBarcode);
-    return res.json(result);
-  } catch (err: any) {
-    console.error('External barcode lookup error:', err);
-    return res.status(500).json({ error: 'internal', message: 'External lookup failed' });
   }
-});
+);
 
-// Keep backwards-compatible /api/lookupBarcode route
-app.post('/api/lookupBarcode', async (req, res) => {
-  try {
-    const { barcode } = req.body;
-    if (!barcode || typeof barcode !== 'string') {
-      return res.status(400).json({ error: 'invalid-argument', message: 'Barcode is required' });
+// Keep backwards-compatible /api/lookupBarcode route (authenticated + rate limited)
+app.post(
+  '/api/lookupBarcode',
+  defaultJsonParser,
+  serverAuth.requireAuth,
+  barcodeRateLimiter,
+  async (req, res) => {
+    try {
+      const { barcode } = req.body || {};
+      if (!barcode || typeof barcode !== 'string') {
+        return res.status(400).json({ error: 'invalid-argument', message: 'Barcode is required' });
+      }
+      const cleanBarcode = barcode.replace(/[\s-]/g, '').trim();
+      if (!/^[0-9A-Za-z-]{4,32}$/.test(cleanBarcode)) {
+        return res.status(400).json({ error: 'invalid-argument', message: 'Invalid barcode format' });
+      }
+      const result = await lookupExternalSources(cleanBarcode);
+      return res.json(result);
+    } catch (err) {
+      console.error('Barcode lookup error:', err);
+      return res.status(500).json({ error: 'internal', message: 'Lookup failed' });
     }
-    const cleanBarcode = barcode.replace(/[\s-]/g, '').trim();
-    if (!/^[0-9A-Za-z-]{4,32}$/.test(cleanBarcode)) {
-      return res.status(400).json({ error: 'invalid-argument', message: 'Invalid barcode format' });
-    }
-    const result = await lookupExternalSources(cleanBarcode);
-    return res.json(result);
-  } catch (err: any) {
-    console.error('Barcode lookup error:', err);
-    return res.status(500).json({ error: 'internal', message: 'Lookup failed' });
   }
-});
+);
 
-// 2. Identify From Photo Endpoint (Upgraded Interactions API + Usage Controls + Safety Guardrails)
-app.post('/api/identifyFromPhoto', async (req, res) => {
-  const result = await runPhotoOcrExtraction(req.body);
-  return res.status(result.status).json(result.body);
-});
+// 2. Identify From Photo Endpoint (verified pharmacy member + rate limited)
+app.post(
+  '/api/identifyFromPhoto',
+  photoJsonParser,
+  serverAuth.requireAuth,
+  aiRateLimiter,
+  serverAuth.requirePharmacyRole(['owner', 'pharmacist', 'cashier']),
+  async (req: AuthenticatedRequest, res) => {
+    const result = await runPhotoOcrExtraction({
+      ...req.body,
+      pharmacyId: req.pharmacyMembership!.pharmacyId,
+    });
+    return res.status(result.status).json(result.body);
+  }
+);
 
 // 2b. AI Catalogue Enrichment & Missing-Fields Assist
-app.post('/api/ai/catalogue-assist', async (req, res) => {
-  const result = await runCatalogueAssist(req.body);
-  return res.status(result.status).json(result.body);
-});
+app.post(
+  '/api/ai/catalogue-assist',
+  defaultJsonParser,
+  serverAuth.requireAuth,
+  aiRateLimiter,
+  serverAuth.requirePharmacyRole(['owner', 'pharmacist', 'cashier']),
+  async (req: AuthenticatedRequest, res) => {
+    const result = await runCatalogueAssist({
+      ...req.body,
+      pharmacyId: req.pharmacyMembership!.pharmacyId,
+    });
+    return res.status(result.status).json(result.body);
+  }
+);
 
 // 2c. Bilingual Hindi/English Voice Search Transcription (gemini-3.5-transcribe)
-app.post('/api/ai/transcribe-search', async (req, res) => {
-  const result = await runVoiceSearchTranscription(req.body);
-  return res.status(result.status).json(result.body);
-});
-
-// 2d. Plain-Language Business Operational Insights Summary
-app.post('/api/ai/insights', async (req, res) => {
-  const result = await runAiBusinessInsights(req.body);
-  return res.status(result.status).json(result.body);
-});
-
-// 2e. AI Usage Metrics & Owner Policy Controls
-app.get('/api/ai/usage', (req, res) => {
-  const pharmacyId = typeof req.query.pharmacyId === 'string' ? req.query.pharmacyId : 'default_pharmacy';
-  return res.json(aiControlsManager.getUsageSummary(pharmacyId));
-});
-
-app.post('/api/ai/controls', (req, res) => {
-  const { pharmacyId, ...patch } = req.body || {};
-  const parsedPatch = AiControlPatchSchema.safeParse(patch);
-  if (!parsedPatch.success) {
-    return res.status(400).json({
-      error: 'invalid-argument',
-      message: 'Invalid AI quota or feature toggle values.',
+app.post(
+  '/api/ai/transcribe-search',
+  audioJsonParser,
+  serverAuth.requireAuth,
+  aiRateLimiter,
+  serverAuth.requirePharmacyRole(['owner', 'pharmacist', 'cashier']),
+  async (req: AuthenticatedRequest, res) => {
+    const result = await runVoiceSearchTranscription({
+      ...req.body,
+      pharmacyId: req.pharmacyMembership!.pharmacyId,
     });
+    return res.status(result.status).json(result.body);
   }
-  const updated = aiControlsManager.updateControls(
-    typeof pharmacyId === 'string' ? pharmacyId : 'default_pharmacy',
-    parsedPatch.data
-  );
-  return res.json(updated);
-});
+);
 
-// 3. 2.5 Lakh+ Indian Medicines Reference Index APIs
-app.get('/api/catalog/stats', async (_req, res) => {
-  await medicineReferenceIndex.loadFromGzipCsv(getDefaultDatasetPath());
-  return res.json(medicineReferenceIndex.getStats());
-});
-
-app.get('/api/catalog/search', async (req, res) => {
-  try {
-    await medicineReferenceIndex.loadFromGzipCsv(getDefaultDatasetPath());
-    const q = typeof req.query.q === 'string' ? req.query.q : '';
-    const rawLimit = Number(req.query.limit || 20);
-    const maxResults = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.round(rawLimit))) : 20;
-    const ranked = medicineReferenceIndex.searchRanked(q, { limit: maxResults });
-    const results = ranked.candidates.map((c) => ({
-      ...c.record,
-      score: c.score,
-      matchConfidence: c.confidence,
-      warnings: c.warnings,
-    }));
-    return res.json({
-      totalIndexed: medicineReferenceIndex.getStats().totalCount,
-      confidence: ranked.confidence,
-      requiresConfirmation: ranked.requiresConfirmation,
-      warnings: ranked.warnings,
-      results,
+// 2d. Plain-Language Business Operational Insights Summary (owner or pharmacist)
+app.post(
+  '/api/ai/insights',
+  defaultJsonParser,
+  serverAuth.requireAuth,
+  aiRateLimiter,
+  serverAuth.requirePharmacyRole(['owner', 'pharmacist']),
+  async (req: AuthenticatedRequest, res) => {
+    const result = await runAiBusinessInsights({
+      ...req.body,
+      pharmacyId: req.pharmacyMembership!.pharmacyId,
     });
-  } catch (err: any) {
-    return res.status(500).json({ error: 'search_failed', message: err?.message || 'Search failed' });
+    return res.status(result.status).json(result.body);
   }
-});
+);
 
-app.post('/api/catalog/matchBrand', async (req, res) => {
-  try {
-    await medicineReferenceIndex.loadFromGzipCsv(getDefaultDatasetPath());
-    const { brandName, strength, dosageForm, manufacturer } = req.body || {};
-    const totalIndexed = medicineReferenceIndex.getStats().totalCount;
-    if (!brandName || typeof brandName !== 'string') {
-      return res.json({
-        matched: false,
-        confidence: 'none',
-        requiresConfirmation: true,
-        warnings: ['Brand name is required'],
-        candidates: [],
-        totalIndexed,
+// 2e. AI Usage Metrics & Owner Policy Controls (strictly RBAC-protected)
+app.get(
+  '/api/ai/usage',
+  serverAuth.requireAuth,
+  controlsRateLimiter,
+  serverAuth.requirePharmacyRole(['owner', 'pharmacist'], (req) => req.query?.pharmacyId),
+  (req: AuthenticatedRequest, res) => {
+    return res.json(aiControlsManager.getUsageSummary(req.pharmacyMembership!.pharmacyId));
+  }
+);
+
+app.post(
+  '/api/ai/controls',
+  defaultJsonParser,
+  serverAuth.requireAuth,
+  controlsRateLimiter,
+  serverAuth.requirePharmacyRole(['owner']),
+  (req: AuthenticatedRequest, res) => {
+    const { pharmacyId: _ignoredPharmacyId, ...patch } = req.body || {};
+    const parsedPatch = AiControlPatchSchema.safeParse(patch);
+    if (!parsedPatch.success) {
+      return res.status(400).json({
+        error: 'invalid-argument',
+        message: 'Invalid AI quota or feature toggle values.',
       });
     }
-    const hit = medicineReferenceIndex.matchBrand(brandName, {
-      expectedStrength: typeof strength === 'string' ? strength : null,
-      expectedDosageForm: typeof dosageForm === 'string' ? dosageForm : null,
-      expectedManufacturer: typeof manufacturer === 'string' ? manufacturer : null,
-    });
-    if (!hit) {
-      return res.json({
-        matched: false,
-        confidence: 'none',
-        requiresConfirmation: true,
-        warnings: ['No reliable match found in Indian medicine index'],
-        candidates: [],
-        totalIndexed,
-      });
+    const updated = aiControlsManager.updateControls(
+      req.pharmacyMembership!.pharmacyId,
+      parsedPatch.data
+    );
+    return res.json(updated);
+  }
+);
+
+// 3. 2.5 Lakh+ Indian Medicines Reference Index APIs (authenticated + rate limited)
+app.get(
+  '/api/catalog/stats',
+  serverAuth.requireAuth,
+  catalogRateLimiter,
+  async (_req, res) => {
+    try {
+      await medicineReferenceIndex.loadFromGzipCsv(getDefaultDatasetPath());
+      return res.json(medicineReferenceIndex.getStats());
+    } catch (err) {
+      console.error('Catalog stats error:', err);
+      return res.status(500).json({ error: 'stats_failed', message: 'Could not load catalogue stats.' });
     }
-    return res.json({
-      matched: true,
-      score: hit.score,
-      confidence: hit.confidence,
-      requiresConfirmation: hit.requiresConfirmation,
-      warnings: hit.warnings,
-      totalIndexed,
-      record: hit.record,
-      candidates: hit.candidates.map((c) => ({
+  }
+);
+
+app.get(
+  '/api/catalog/search',
+  serverAuth.requireAuth,
+  catalogRateLimiter,
+  async (req, res) => {
+    try {
+      await medicineReferenceIndex.loadFromGzipCsv(getDefaultDatasetPath());
+      const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
+      const rawLimit = Number(req.query.limit || 20);
+      const maxResults = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.round(rawLimit))) : 20;
+      const ranked = medicineReferenceIndex.searchRanked(q, { limit: maxResults });
+      const results = ranked.candidates.map((c) => ({
         ...c.record,
         score: c.score,
         matchConfidence: c.confidence,
         warnings: c.warnings,
-      })),
-    });
-  } catch (err: any) {
-    return res.status(500).json({ error: 'match_failed', message: err?.message || 'Brand match failed' });
+      }));
+      return res.json({
+        totalIndexed: medicineReferenceIndex.getStats().totalCount,
+        confidence: ranked.confidence,
+        requiresConfirmation: ranked.requiresConfirmation,
+        warnings: ranked.warnings,
+        results,
+      });
+    } catch (err) {
+      console.error('Catalog search error:', err);
+      return res.status(500).json({ error: 'search_failed', message: 'Catalogue search failed.' });
+    }
   }
+);
+
+app.post(
+  '/api/catalog/matchBrand',
+  defaultJsonParser,
+  serverAuth.requireAuth,
+  catalogRateLimiter,
+  async (req, res) => {
+    try {
+      await medicineReferenceIndex.loadFromGzipCsv(getDefaultDatasetPath());
+      const { brandName, strength, dosageForm, manufacturer } = req.body || {};
+      const totalIndexed = medicineReferenceIndex.getStats().totalCount;
+      if (!brandName || typeof brandName !== 'string') {
+        return res.json({
+          matched: false,
+          confidence: 'none',
+          requiresConfirmation: true,
+          warnings: ['Brand name is required'],
+          candidates: [],
+          totalIndexed,
+        });
+      }
+      const hit = medicineReferenceIndex.matchBrand(brandName.slice(0, 180), {
+        expectedStrength: typeof strength === 'string' ? strength.slice(0, 80) : null,
+        expectedDosageForm: typeof dosageForm === 'string' ? dosageForm.slice(0, 40) : null,
+        expectedManufacturer: typeof manufacturer === 'string' ? manufacturer.slice(0, 160) : null,
+      });
+      if (!hit) {
+        return res.json({
+          matched: false,
+          confidence: 'none',
+          requiresConfirmation: true,
+          warnings: ['No reliable match found in Indian medicine index'],
+          candidates: [],
+          totalIndexed,
+        });
+      }
+      return res.json({
+        matched: true,
+        score: hit.score,
+        confidence: hit.confidence,
+        requiresConfirmation: hit.requiresConfirmation,
+        warnings: hit.warnings,
+        totalIndexed,
+        record: hit.record,
+        candidates: hit.candidates.map((c) => ({
+          ...c.record,
+          score: c.score,
+          matchConfidence: c.confidence,
+          warnings: c.warnings,
+        })),
+      });
+    } catch (err) {
+      console.error('Catalog matchBrand error:', err);
+      return res.status(500).json({ error: 'match_failed', message: 'Brand matching failed.' });
+    }
+  }
+);
+
+// Explicit JSON 404 for unknown API endpoints
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'not-found', message: 'API endpoint not found.' });
 });
 
 // Static SPA serving in production; Vite Middleware mounting in development

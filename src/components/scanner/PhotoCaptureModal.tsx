@@ -1,6 +1,7 @@
 import React, { useState, useRef, useMemo } from 'react';
 import { Camera, AlertTriangle, CheckCircle, Sparkles, X, ChevronRight, ShieldAlert } from 'lucide-react';
 import { usePharmacy } from '../../services/store.tsx';
+import { authFetch } from '../../lib/authFetch.ts';
 import { Product, DosageForm } from '../../types/pharmacy.ts';
 import { parseRupeesToPaise, formatPaise } from '../../domain/rules.ts';
 import { detectDuplicateBarcode } from '../../domain/medicineMatcher.ts';
@@ -95,7 +96,7 @@ export const PhotoCaptureModal: React.FC<PhotoCaptureModalProps> = ({
       const compressedDataUrl = await processImageFile(file);
       setImagePreview(compressedDataUrl);
 
-      const res = await fetch('/api/identifyFromPhoto', {
+      const res = await authFetch('/api/identifyFromPhoto', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

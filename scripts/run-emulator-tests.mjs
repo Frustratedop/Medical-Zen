@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const DEMO_PROJECT_ID = 'demo-medicalzen';
-const TARGET_DATABASE_ID = 'ai-studio-medicalzen-b8f43809-898e-402c-bcd0-6612d15039ec';
+const TARGET_DATABASE_ID = 'ai-studio-remixmedicalzen-31fd0ead-7caa-4ab0-8820-12ecd7ede523';
 
 const insideEmulators = Boolean(
   process.env.FIRESTORE_EMULATOR_HOST &&

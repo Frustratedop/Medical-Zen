@@ -862,3 +862,55 @@ export interface OperatingExpense {
   updatedAt: string;
   createdByUid: string;
 }
+
+export type ScanStaffDecision =
+  | 'confirmed'
+  | 'linked_product'
+  | 'linked_batch'
+  | 'created_draft_purchase'
+  | 'pos_added'
+  | 'opened_url_external'
+  | 'opened_url_blocked'
+  | 'cancelled'
+  | 'rejected';
+
+export interface ScanAuditEventPayload {
+  branchId?: string | null;
+  captureMethod: 'camera' | 'image_upload' | 'manual' | 'wedge';
+  symbology?: string | null;
+  classification:
+    | 'traditional_barcode'
+    | 'qr_text'
+    | 'qr_url'
+    | 'gs1_datamatrix'
+    | 'gs1_digital_link'
+    | 'unknown';
+  parserVersion: string;
+  payloadHashSha256: string;
+  sanitizedPreview: string;
+  gtin?: string | null;
+  batchNumber?: string | null;
+  verificationStatus:
+    | 'decoded'
+    | 'parsed'
+    | 'catalogue_matched'
+    | 'verification_unavailable'
+    | 'verified_by_source'
+    | 'mismatch'
+    | 'invalid_or_unsupported';
+  verificationProvider: string;
+  catalogueMatchOutcome:
+    | 'pharmacy_product'
+    | 'starter_catalogue'
+    | 'reference_250k'
+    | 'external_db'
+    | 'ocr_strip'
+    | 'unmatched'
+    | 'url_or_text';
+  staffDecision: ScanStaffDecision;
+  productId?: string | null;
+  batchId?: string | null;
+  purchaseId?: string | null;
+  notes?: string | null;
+}
+

@@ -11,8 +11,10 @@ import {
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase.ts';
+import { authFetch } from '../lib/authFetch.ts';
 import { INDIAN_MEDICINES_SEED } from '../data/indianMedicinesSeed.ts';
 import {
+  Batch,
   DosageForm,
   MedicineCatalogItem,
   MedicineMatchSource,
@@ -21,6 +23,16 @@ import {
   UnifiedCatalogueSearchResult,
   UserMedicine,
 } from '../types/pharmacy.ts';
+import {
+  type ParsedScanPayload,
+  parseScanPayload,
+} from '../domain/scanPayloadParser.ts';
+import {
+  type CatalogueComparisonResult,
+  type VerificationEvidence,
+  compareScannedWithCatalogue,
+  verifyMedicinePayload,
+} from '../domain/verificationService.ts';
 import {
   normalizeDosageForm,
   parseGs1Barcode,
@@ -80,7 +92,12 @@ export interface LookupResult {
   missingFields?: string[];
   safetyNotice?: string;
   notes?: string;
+  parsedPayload: ParsedScanPayload;
+  verification: VerificationEvidence;
+  comparison: CatalogueComparisonResult;
 }
+
+type BaseLookupResult = Omit<LookupResult, 'parsedPayload' | 'verification' | 'comparison'>;
 
 export function buildBarcodeCandidates(barcode: string): string[] {
   const parsed = parseGs1Barcode(barcode);
@@ -123,7 +140,7 @@ export async function fetchReferenceCatalogStats(): Promise<{
   ready: boolean;
 }> {
   try {
-    const res = await fetch('/api/catalog/stats');
+    const res = await authFetch('/api/catalog/stats');
     if (!res.ok) return { totalCount: 0, activeCount: 0, ready: false };
     return await res.json();
   } catch {
@@ -151,7 +168,7 @@ export async function searchReferenceCatalog250k(
       results: [],
     };
   }
-  const res = await fetch(
+  const res = await authFetch(
     `/api/catalog/search?q=${encodeURIComponent(clean)}&limit=${encodeURIComponent(String(maxResults))}`
   );
   if (!res.ok) {
@@ -191,7 +208,7 @@ export async function matchBrandIn250k(
 
   if (!payload.brandName) return { matched: false, confidence: 'none', warnings: [], candidates: [] };
   try {
-    const res = await fetch('/api/catalog/matchBrand', {
+    const res = await authFetch('/api/catalog/matchBrand', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -347,14 +364,72 @@ export async function searchUnifiedCatalogue(
  */
 export async function runMedicineIdentificationPipeline(params: {
   rawBarcode?: string;
+  symbology?: string | null;
   imageBase64?: string;
   mimeType?: string;
   selectedRecord?: IndexedMedicineHit;
   existingProducts?: Product[];
   existingBarcodes?: ProductBarcode[];
+  existingBatches?: Batch[];
   pharmacyId?: string | null;
   onStepChange?: (stepLabel: string) => void;
 }): Promise<LookupResult> {
+  const parsedPayload = parseScanPayload(params.rawBarcode || '', {
+    symbology: params.symbology,
+  });
+
+  const existingProducts = params.existingProducts || [];
+  const existingBarcodes = params.existingBarcodes || [];
+  const existingBatches = params.existingBatches || [];
+
+  const finalizeResult = async (base: BaseLookupResult): Promise<LookupResult> => {
+    const matchedProduct = base.productId
+      ? existingProducts.find((p) => p.productId === base.productId) || null
+      : null;
+    const isDiscontinuedReference = Boolean(
+      base.candidates.some((c) => c.isDiscontinued && c.brandName === base.brandName)
+    );
+    const comparison = compareScannedWithCatalogue({
+      parsed: parsedPayload,
+      matchedProduct,
+      matchedCatalogueName: base.brandName || null,
+      matchedCatalogueMrpRupees: base.mrp,
+      isDiscontinuedReference,
+      existingBatches,
+    });
+    const verification = await verifyMedicinePayload({
+      parsed: parsedPayload,
+      matchedProduct,
+      matchedCatalogueName: base.brandName || null,
+      matchedCatalogueMrpRupees: base.mrp,
+      isDiscontinuedReference,
+      existingBarcodes,
+      existingBatches,
+    });
+    return {
+      ...base,
+      parsedPayload,
+      verification,
+      comparison,
+    };
+  };
+
+  const base = await runBaseMedicineIdentification(params);
+  return finalizeResult(base);
+}
+
+async function runBaseMedicineIdentification(params: {
+  rawBarcode?: string;
+  symbology?: string | null;
+  imageBase64?: string;
+  mimeType?: string;
+  selectedRecord?: IndexedMedicineHit;
+  existingProducts?: Product[];
+  existingBarcodes?: ProductBarcode[];
+  existingBatches?: Batch[];
+  pharmacyId?: string | null;
+  onStepChange?: (stepLabel: string) => void;
+}): Promise<BaseLookupResult> {
   const {
     rawBarcode,
     imageBase64,
@@ -465,7 +540,7 @@ export async function runMedicineIdentificationPipeline(params: {
 
     onStepChange?.('Step 2/3: Checking drug registries & barcode databases...');
     try {
-      const extRes = await fetch('/api/lookupExternalBarcode', {
+      const extRes = await authFetch('/api/lookupExternalBarcode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ barcode: lookupBarcode }),
@@ -527,7 +602,7 @@ export async function runMedicineIdentificationPipeline(params: {
   // Step 3: Gemini Vision OCR (when strip photo provided)
   if (imageBase64) {
     onStepChange?.('Step 3/3: Extracting printed label details with Gemini Vision...');
-    const ocrRes = await fetch('/api/identifyFromPhoto', {
+    const ocrRes = await authFetch('/api/identifyFromPhoto', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

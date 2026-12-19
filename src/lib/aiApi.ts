@@ -1,5 +1,6 @@
 import type { BusinessInsightsReport } from '../domain/inventoryIntelligence.ts';
 import type { IndexedMedicineHit } from '../services/medicineCatalogService.ts';
+import { authFetch } from './authFetch.ts';
 
 export interface AiPolicySnapshot {
   photoOcrEnabled: boolean;
@@ -94,7 +95,7 @@ export async function runCatalogueAssistApi(params: {
   barcode?: string;
   packConfigConfirmed?: boolean;
 }): Promise<CatalogueAssistResponse> {
-  const res = await fetch('/api/ai/catalogue-assist', {
+  const res = await authFetch('/api/ai/catalogue-assist', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -112,7 +113,7 @@ export async function transcribeVoiceSearchApi(params: {
   mimeType: string;
   languageHint?: 'auto' | 'en-IN' | 'hi-IN';
 }): Promise<VoiceTranscribeResponse> {
-  const res = await fetch('/api/ai/transcribe-search', {
+  const res = await authFetch('/api/ai/transcribe-search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -129,7 +130,7 @@ export async function summarizeInsightsWithAiApi(params: {
   language: 'en' | 'hi';
   payload: BusinessInsightsReport['sanitizedAiPayload'];
 }): Promise<AiInsightsResponse> {
-  const res = await fetch('/api/ai/insights', {
+  const res = await authFetch('/api/ai/insights', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -147,7 +148,7 @@ export async function summarizeInsightsWithAiApi(params: {
 
 export async function fetchAiUsageApi(pharmacyId?: string | null): Promise<AiUsageSummaryDto> {
   const qs = pharmacyId ? `?pharmacyId=${encodeURIComponent(pharmacyId)}` : '';
-  const res = await fetch(`/api/ai/usage${qs}`);
+  const res = await authFetch(`/api/ai/usage${qs}`);
   if (!res.ok) {
     throw new Error('Could not fetch AI usage metrics');
   }
@@ -158,7 +159,7 @@ export async function updateAiControlsApi(
   pharmacyId: string | null | undefined,
   patch: Partial<AiPolicySnapshot>
 ): Promise<AiUsageSummaryDto> {
-  const res = await fetch('/api/ai/controls', {
+  const res = await authFetch('/api/ai/controls', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ pharmacyId, ...patch }),

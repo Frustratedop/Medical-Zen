@@ -42,6 +42,8 @@ import {
   fetchAiUsageApi,
   updateAiControlsApi,
 } from '../lib/aiApi.ts';
+import { isApiV1Configured, MEDICAL_ZEN_PLANS } from '../api/index.ts';
+import { CreditCard, FileDown } from 'lucide-react';
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -69,6 +71,9 @@ export const SettingsPage: React.FC = () => {
   const { firebaseUser, signIn, authBusy } = useFirebaseAuth();
   const { locale, setLocale, t } = useI18n();
   const [isTestPrintModalOpen, setIsTestPrintModalOpen] = useState(false);
+  const [subscriptionNotice, setSubscriptionNotice] = useState<string | null>(null);
+  const [privacyNotice, setPrivacyNotice] = useState<string | null>(null);
+  const apiV1Ready = isApiV1Configured();
 
   // Pharmacy Profile Fields
   const [name, setName] = useState(currentPharmacy?.name || '');
@@ -1818,6 +1823,93 @@ export const SettingsPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Subscription & Usage (Honest pre-billing state; zero fake payment confirmation) */}
+      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CreditCard className="w-4 h-4 text-teal-700" />
+            <h2 className="font-bold text-sm text-slate-900">Subscription &amp; Usage</h2>
+          </div>
+          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200 capitalize w-fit">
+            Status: {currentPharmacy?.subscriptionStatus || 'trial'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+            <div className="text-[11px] text-slate-500">Trial Ends</div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {currentPharmacy?.trialEndsAt
+                ? new Date(currentPharmacy.trialEndsAt).toLocaleDateString('en-IN')
+                : 'Not set'}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+            <div className="text-[11px] text-slate-500">Active Branches</div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {branches.length}
+            </div>
+          </div>
+          <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+            <div className="text-[11px] text-slate-500">Active Staff &amp; Invites</div>
+            <div className="font-semibold text-slate-900 mt-0.5">
+              {memberships.length} active / {invitations.length} invited
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          {MEDICAL_ZEN_PLANS.map((plan) => (
+            <div
+              key={plan.code}
+              className="p-4 rounded-xl border border-slate-200 bg-white flex flex-col justify-between gap-3"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-bold text-slate-900">{plan.name}</span>
+                  <span className="font-bold text-teal-700">
+                    &#8377;{plan.monthlyPriceInr}
+                    <span className="font-normal text-slate-500">/mo</span>
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Up to {plan.maxBranches} branch{plan.maxBranches > 1 ? 'es' : ''} &middot; {plan.maxStaff} staff users
+                </p>
+                <ul className="space-y-1 text-[11px] text-slate-600 pt-1">
+                  {plan.features.map((feat) => (
+                    <li key={feat}>&bull; {feat}</li>
+                  ))}
+                </ul>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setSubscriptionNotice(
+                    apiV1Ready
+                      ? `Upgrade intent for ${plan.name} (₹${plan.monthlyPriceInr}/mo) requires the live billing webhook endpoint before activation.`
+                      : `Online billing is not connected yet (VITE_API_BASE_URL is unset). Your ${plan.name} (₹${plan.monthlyPriceInr}/mo) selection was not charged — contact support@medicalzen.in for onboarding.`
+                  )
+                }
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 font-semibold text-xs transition-colors"
+              >
+                Request {plan.name} Plan
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {subscriptionNotice && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px]">
+            {subscriptionNotice}
+          </div>
+        )}
+        <p className="text-[11px] text-slate-500">
+          {apiV1Ready
+            ? 'Connected to /api/v1/ contract. Paid plan activation happens only after verified server-side payment confirmation.'
+            : 'Billing API pending backend setup. No online payments are processed from this frontend build.'}
+        </p>
+      </div>
+
       {/* Stage 12: Statutory Retention, Privacy & Account Closure */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
         <h2 className="font-bold text-sm text-slate-900">Privacy, Retention & Statutory Compliance</h2>
@@ -1836,10 +1928,47 @@ export const SettingsPage: React.FC = () => {
 
         <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
           <div>
-            <span className="font-semibold text-slate-800">Account Closure & Tenant Purge:</span>
-            <p className="text-[11px] text-slate-500">Contact platform administration at <code>support@medicalzen.in</code> for verified deletion.</p>
+            <span className="font-semibold text-slate-800">Account Closure, Export &amp; Tenant Purge:</span>
+            <p className="text-[11px] text-slate-500">
+              Contact platform administration at <code>support@medicalzen.in</code> for verified deletion or statutory data export.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setPrivacyNotice(
+                  apiV1Ready
+                    ? 'Use the /api/v1/privacy/requests endpoint once account verification workflows are live on the backend.'
+                    : 'Automated data export requests require the backend /api/v1/privacy/requests API (not yet configured). Email support@medicalzen.in for a verified export.'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs"
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              Request Data Export
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setPrivacyNotice(
+                  apiV1Ready
+                    ? 'Deletion requests are queued for manual statutory review via /api/v1/privacy/requests. No data has been deleted.'
+                    : 'Self-serve account deletion is pending backend setup. No data has been deleted — email support@medicalzen.in for verified tenant closure.'
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-semibold text-xs"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Request Deletion
+            </button>
           </div>
         </div>
+        {privacyNotice && (
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-700 text-[11px]">
+            {privacyNotice}
+          </div>
+        )}
       </div>
 
       {/* Add Branch Modal */}

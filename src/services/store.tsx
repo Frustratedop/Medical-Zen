@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { authFetch } from '../lib/authFetch.ts';
 import {
   AuditLog,
   Batch,
@@ -41,6 +42,7 @@ import {
   ReturnType,
   Sale,
   ScheduleHPrescription,
+  ScanAuditEventPayload,
   SharedInvoiceData,
   StockMovement,
   StockTransfer,
@@ -138,6 +140,7 @@ import {
   confirmProductPackagingRemote,
   dispatchStockTransferRemote,
   linkBarcodeRemote,
+  logScanAuditRemote,
   lookupBarcodeRemote,
   receiveStockTransferRemote,
   subscribeBatches,
@@ -477,6 +480,7 @@ interface PharmacyContextType extends AppState {
     referenceNo?: string | null;
   }) => Promise<{ expenseId: string; voucherNumber: string }>;
   voidOperatingExpense: (params: { expenseId: string; voidReason: string }) => Promise<void>;
+  logScanAudit: (payload: ScanAuditEventPayload) => Promise<void>;
 }
 
 const PharmacyContext = createContext<PharmacyContextType | null>(null);
@@ -1320,7 +1324,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     try {
       const lookupCode = parsed.gtin13 || parsed.gtin || clean;
-      const res = await fetch('/api/lookupBarcode', {
+      const res = await authFetch('/api/lookupBarcode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ barcode: lookupCode }),
@@ -4043,6 +4047,20 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
   };
 
+  const logScanAudit = async (payload: ScanAuditEventPayload): Promise<void> => {
+    if (!currentPharmacy || isDemoMode) return;
+    try {
+      await logScanAuditRemote({
+        ...payload,
+        pharmacyId: currentPharmacy.pharmacyId,
+        branchId: payload.branchId ?? selectedBranchId ?? null,
+      });
+    } catch (err) {
+      // Non-blocking audit logging should never disrupt barcode confirmation flow
+      console.warn('Scan audit logging skipped:', err instanceof Error ? err.message : err);
+    }
+  };
+
   const clearLegacySession = useCallback(() => {
     clearLegacySessionStorage();
     setLegacySessionSummary(detectLegacySessionData());
@@ -4144,6 +4162,7 @@ export const PharmacyProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         getSharedInvoice,
         recordOperatingExpense,
         voidOperatingExpense,
+        logScanAudit,
       }}
     >
       {children}
